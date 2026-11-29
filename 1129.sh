@@ -3,7 +3,6 @@
 # VLESS + XTLS-RPRX-VISION + REALITY + UDP 一键部署
 # 系统：Ubuntu 22.04 / 24.04、Debian 12+
 # 核心：Xray-core
-# Telegram：MarkdownV2 + 纯文本自动降级
 # ================================================================
 
 set -Eeuo pipefail
@@ -20,7 +19,6 @@ REALITY_DOMAIN="${REALITY_DOMAIN:-lbs.qq.com}"
 
 WORK_DIR="/usr/local/etc/xray"
 CONFIG_FILE="${WORK_DIR}/config.json"
-BACKUP_DIR="/root/xray-backup-$(date +%Y%m%d-%H%M%S)"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -36,14 +34,13 @@ error()   { echo -e "${RED}[✗]${NC} $*"; exit 1; }
 [[ $EUID -eq 0 ]] || error "请使用 root 运行"
 command -v apt-get >/dev/null || error "仅支持 Debian / Ubuntu"
 
-# 检查端口
 [[ "$XRAY_PORT" =~ ^[0-9]+$ ]] || error "端口必须是数字"
 (( XRAY_PORT >= 1 && XRAY_PORT <= 65535 )) || error "端口范围必须是 1-65535"
 
 # ── 2. Telegram 配置 ─────────────────────────────────────────────
 
 if [[ -z "$TG_TOKEN" ]]; then
-    read -r -s -p "请输入新的 Telegram Bot Token（直接回车跳过）: " TG_TOKEN
+    read -r -s -p "请输入 Telegram Bot Token（直接回车跳过）: " TG_TOKEN
     echo
 fi
 
@@ -68,7 +65,8 @@ install_dependencies() {
         python3 \
         iptables \
         sed \
-        grep
+        grep \
+        util-linux
 
     success "系统依赖安装完成"
 }
@@ -102,19 +100,16 @@ generate_keys() {
     info "生成 UUID..."
 
     UUID="$(/usr/local/bin/xray uuid)" || error "UUID 生成失败"
-
     [[ -n "$UUID" ]] || error "生成的 UUID 为空"
 
     info "生成 REALITY 密钥..."
 
     local key_output
-
     key_output="$(/usr/local/bin/xray x25519 2>&1)" || {
         echo "$key_output"
         error "REALITY 密钥生成失败"
     }
 
-    # 兼容不同版本 Xray 的私钥输出格式
     PRIVATE_KEY="$(
         printf '%s\n' "$key_output" |
         sed -nE '
@@ -124,14 +119,6 @@ generate_keys() {
         head -1 |
         tr -d '\r'
     )"
-
-    # 兼容 Xray 26.11.9:
-    # Password (PublicKey): xxxxx
-    #
-    # 同时兼容旧版本:
-    # Public key: xxxxx
-    # PublicKey: xxxxx
-    # Password: xxxxx
 
     PUBLIC_KEY="$(
         printf '%s\n' "$key_output" |
@@ -153,8 +140,20 @@ generate_keys() {
         error "无法识别 Xray REALITY 密钥格式，停止部署"
     fi
 
-    SHORT_ID="$(openssl rand -hex 8)" || error "Short ID 生成失败"
+    # 关键校验：REALITY 要求 base64url，若是 hex 说明 Xray 版本太旧
+    if [[ "$PRIVATE_KEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        echo "===== 私钥原始输出 ====="
+        echo "$PRIVATE_KEY"
+        error "私钥是 hex 格式，REALITY 需要 base64url。请升级 Xray 后重试"
+    fi
 
+    if [[ ${#PRIVATE_KEY} -lt 40 || ${#PRIVATE_KEY} -gt 50 ]]; then
+        echo "===== 私钥原始输出 ====="
+        echo "$PRIVATE_KEY"
+        error "私钥长度异常，可能解析失败"
+    fi
+
+    SHORT_ID="$(openssl rand -hex 8)" || error "Short ID 生成失败"
     [[ -n "$SHORT_ID" ]] || error "Short ID 为空"
 
     success "UUID、REALITY 密钥、Short ID 生成完成"
@@ -166,9 +165,10 @@ backup_config() {
     mkdir -p "$WORK_DIR"
 
     if [[ -f "$CONFIG_FILE" ]]; then
-        mkdir -p "$BACKUP_DIR"
-        cp -a "$CONFIG_FILE" "$BACKUP_DIR/config.json"
-        warn "原配置已备份：$BACKUP_DIR/config.json"
+        local backup_dir="/root/xray-backup-$(date +%Y%m%d-%H%M%S)"
+        mkdir -p "$backup_dir"
+        cp -a "$CONFIG_FILE" "$backup_dir/config.json"
+        warn "原配置已备份：$backup_dir/config.json"
     fi
 }
 
@@ -194,13 +194,11 @@ config = {
     "log": {
         "loglevel": "warning"
     },
-
     "inbounds": [
         {
             "listen": "0.0.0.0",
             "port": int(port),
             "protocol": "vless",
-
             "settings": {
                 "clients": [
                     {
@@ -210,49 +208,28 @@ config = {
                 ],
                 "decryption": "none"
             },
-
             "streamSettings": {
                 "network": "tcp",
                 "security": "reality",
-
                 "realitySettings": {
                     "show": False,
                     "dest": domain + ":443",
                     "xver": 0,
-
-                    "serverNames": [
-                        domain
-                    ],
-
+                    "serverNames": [domain],
                     "privateKey": private_key,
-
-                    "shortIds": [
-                        short_id
-                    ]
+                    "shortIds": [short_id]
                 }
             },
-
             "sniffing": {
                 "enabled": True,
-                "destOverride": [
-                    "http",
-                    "tls",
-                    "quic"
-                ],
+                "destOverride": ["http", "tls", "quic"],
                 "routeOnly": True
             }
         }
     ],
-
     "outbounds": [
-        {
-            "protocol": "freedom",
-            "tag": "direct"
-        },
-        {
-            "protocol": "blackhole",
-            "tag": "block"
-        }
+        {"protocol": "freedom", "tag": "direct"},
+        {"protocol": "blackhole", "tag": "block"}
     ]
 }
 
@@ -262,23 +239,14 @@ with open(path, "w", encoding="utf-8") as f:
 
 PY
 
-    # ============================================================
-    # 关键修复：
-    # Xray 服务以 xray 用户运行，而不是 root。
-    # 600 权限会导致 xray 用户无法读取配置文件。
-    # 改为 root:xray + 640。
-    # ============================================================
-
     chown root:xray "$CONFIG_FILE"
     chmod 640 "$CONFIG_FILE"
 
-    # 检查配置文件是否可被 Xray 服务用户读取
-    if ! sudo -u xray test -r "$CONFIG_FILE"; then
+    if ! runuser -u xray -- test -r "$CONFIG_FILE"; then
         error "xray 用户无法读取配置文件，请检查目录和文件权限"
     fi
 
-    success "Xray 配置写入完成"
-    success "配置文件权限检查通过：root:xray 640"
+    success "Xray 配置写入完成，权限检查通过：root:xray 640"
 }
 
 # ── 8. 检查配置 ─────────────────────────────────────────────────
@@ -293,36 +261,55 @@ validate_config() {
     success "Xray 配置检查通过"
 }
 
-# ── 9. 配置防火墙 ────────────────────────────────────────────────
+# ── 9. REALITY target 连通性诊断 ────────────────────────────────
+
+check_reality_target() {
+    info "检查 REALITY target 连通性：$REALITY_DOMAIN:443..."
+
+    if timeout 10 /usr/local/bin/xray tls ping "$REALITY_DOMAIN" 2>&1 | grep -qi "handshake succeeded"; then
+        success "target TLS 握手正常"
+    else
+        warn "target TLS 握手异常，REALITY 伪装可能失效"
+        warn "建议更换 REALITY_DOMAIN 为稳定 target，例如 www.microsoft.com / www.apple.com"
+        warn "如仍要继续，请自行确保 target 可达"
+    fi
+}
+
+# ── 10. 配置防火墙 ────────────────────────────────────────────────
 
 open_firewall() {
     info "处理 TCP ${XRAY_PORT} 防火墙规则..."
 
     if command -v ufw >/dev/null 2>&1; then
         if ufw status 2>/dev/null | grep -q "Status: active"; then
-            ufw allow "${XRAY_PORT}/tcp" || true
+            ufw allow "${XRAY_PORT}/tcp" || warn "ufw 规则添加失败"
         fi
     fi
 
-    iptables -C INPUT \
-        -p tcp --dport "$XRAY_PORT" -j ACCEPT \
-        2>/dev/null ||
-    iptables -I INPUT \
-        -p tcp --dport "$XRAY_PORT" -j ACCEPT \
-        2>/dev/null || true
+    if ! iptables -C INPUT -p tcp --dport "$XRAY_PORT" -j ACCEPT 2>/dev/null; then
+        iptables -I INPUT -p tcp --dport "$XRAY_PORT" -j ACCEPT 2>/dev/null \
+            || warn "iptables 规则添加失败（容器/受限环境常见）"
+    fi
+
+    # 尝试持久化 iptables（Debian/Ubuntu 需 netfilter-persistent 或 iptables-save）
+    if command -v netfilter-persistent >/dev/null 2>&1; then
+        netfilter-persistent save >/dev/null 2>&1 || warn "iptables 规则持久化失败"
+    elif command -v iptables-save >/dev/null 2>&1; then
+        mkdir -p /etc/iptables
+        iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+    fi
 
     success "本机防火墙规则处理完成"
-
     warn "AWS EC2 安全组需要手动放行 TCP ${XRAY_PORT}"
-    warn "UDP 应用数据通过代理隧道传输，不需要独立开放服务器 UDP 端口"
+    warn "UDP 应用数据通过 VLESS 隧道传输，不需要独立开放服务器 UDP 端口"
 }
 
-# ── 10. 启动 Xray ────────────────────────────────────────────────
+# ── 11. 启动 Xray ────────────────────────────────────────────────
 
 start_xray() {
     info "启动 Xray 服务..."
 
-    systemctl enable xray
+    systemctl enable xray >/dev/null 2>&1
     systemctl restart xray
 
     sleep 2
@@ -336,32 +323,24 @@ start_xray() {
     fi
 }
 
-# ── 11. 获取公网 IPv4 ───────────────────────────────────────────
+# ── 12. 获取公网 IPv4 ───────────────────────────────────────────
 
 get_public_ip() {
     local ip=""
 
-    ip="$(curl -4 -fsS --max-time 6 \
+    ip="$(curl -4 -fsS --max-time 6 --retry 2 \
         https://api4.ipify.org 2>/dev/null || true)"
+    if [[ -n "$ip" ]]; then echo "$ip"; return; fi
 
-    if [[ -n "$ip" ]]; then
-        echo "$ip"
-        return
-    fi
-
-    ip="$(curl -4 -fsS --max-time 6 \
+    ip="$(curl -4 -fsS --max-time 6 --retry 2 \
         https://ipv4.icanhazip.com 2>/dev/null |
         tr -d '[:space:]' || true)"
-
-    if [[ -n "$ip" ]]; then
-        echo "$ip"
-        return
-    fi
+    if [[ -n "$ip" ]]; then echo "$ip"; return; fi
 
     echo "YOUR_SERVER_IP"
 }
 
-# ── 12. Telegram 推送 ───────────────────────────────────────────
+# ── 13. Telegram 推送（纯文本为主） ─────────────────────────────
 
 send_telegram() {
     local server_ip="$1"
@@ -372,64 +351,7 @@ send_telegram() {
         return 0
     fi
 
-    local msg_md
-
-    msg_md=$(cat <<EOF
-🚀 *VLESS 节点部署成功*
-
-\`\`\`
-协议: VLESS
-地址: ${server_ip}
-端口: ${XRAY_PORT}
-UUID: ${UUID}
-传输: TCP
-安全: REALITY
-流控: xtls-rprx-vision
-UDP: VLESS 隧道转发
-SNI: ${REALITY_DOMAIN}
-Public Key: ${PUBLIC_KEY}
-Short ID: ${SHORT_ID}
-\`\`\`
-
-🔗 \`${link}\`
-
-⚠️ AWS 安全组请放行 TCP ${XRAY_PORT}
-EOF
-)
-
-    local http_code
-
-    http_code="$(
-        curl -sS --max-time 15 \
-            -o /tmp/tg_resp.json \
-            -w "%{http_code}" \
-            -X POST \
-            "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-            -H "Content-Type: application/json" \
-            -d "$(
-                python3 -c '
-import json,sys
-print(json.dumps({
-    "chat_id":sys.argv[1],
-    "text":sys.stdin.read(),
-    "parse_mode":"MarkdownV2",
-    "disable_web_page_preview":True
-}))
-' "$TG_CHAT_ID" <<< "$msg_md"
-            )" 2>/dev/null || true
-    )"
-
-    if [[ "$http_code" == "200" ]] &&
-       grep -q '"ok":true' /tmp/tg_resp.json 2>/dev/null; then
-
-        success "Telegram MarkdownV2 推送成功"
-        return 0
-    fi
-
-    warn "MarkdownV2 推送失败，自动降级纯文本..."
-
     local plain_msg
-
     plain_msg="VLESS 节点部署成功
 
 协议: VLESS
@@ -449,11 +371,13 @@ ${link}
 
 AWS 安全组请放行 TCP ${XRAY_PORT}"
 
-    local fallback_code
+    local resp_file
+    resp_file="$(mktemp)"
 
-    fallback_code="$(
+    local http_code
+    http_code="$(
         curl -sS --max-time 15 \
-            -o /tmp/tg_resp_plain.json \
+            -o "$resp_file" \
             -w "%{http_code}" \
             -X POST \
             "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
@@ -463,28 +387,26 @@ AWS 安全组请放行 TCP ${XRAY_PORT}"
             2>/dev/null || true
     )"
 
-    if [[ "$fallback_code" == "200" ]] &&
-       grep -q '"ok":true' /tmp/tg_resp_plain.json 2>/dev/null; then
-
-        success "Telegram 纯文本降级推送成功"
+    if [[ "$http_code" == "200" ]] && grep -q '"ok":true' "$resp_file" 2>/dev/null; then
+        success "Telegram 推送成功"
     else
-        warn "Telegram 推送失败"
-        cat /tmp/tg_resp_plain.json 2>/dev/null || true
+        warn "Telegram 推送失败，响应如下："
+        cat "$resp_file" 2>/dev/null || true
     fi
+
+    rm -f "$resp_file"
 }
 
-# ── 13. 输出节点信息 ─────────────────────────────────────────────
+# ── 14. 输出节点信息 ─────────────────────────────────────────────
 
 print_and_notify() {
     info "获取公网 IPv4..."
 
     local server_ip
     server_ip="$(get_public_ip)"
-
     success "公网 IP: $server_ip"
 
     local link
-
     link="$(
         python3 - \
             "$UUID" \
@@ -510,15 +432,8 @@ params = urllib.parse.urlencode({
     "type": "tcp"
 })
 
-name = urllib.parse.quote(
-    "VLESS-REALITY-" + host,
-    safe=""
-)
-
-print(
-    f"vless://{uid}@{host}:{port}?{params}#{name}"
-)
-
+name = urllib.parse.quote("VLESS-REALITY-" + host, safe="-_")
+print(f"vless://{uid}@{host}:{port}?{params}#{name}")
 PY
     )"
 
@@ -526,7 +441,6 @@ PY
     echo -e "${GREEN}================================================${NC}"
     echo -e "${GREEN}     VLESS + REALITY + VISION 部署成功${NC}"
     echo -e "${GREEN}================================================${NC}"
-
     echo "地址       : $server_ip"
     echo "端口       : $XRAY_PORT"
     echo "UUID       : $UUID"
@@ -536,21 +450,18 @@ PY
     echo "Public Key : $PUBLIC_KEY"
     echo "Short ID   : $SHORT_ID"
     echo "UDP        : 通过 VLESS 隧道转发"
-
     echo
     echo "节点链接:"
     echo "$link"
-
     echo
     echo "AWS 安全组：放行 TCP $XRAY_PORT"
     echo "服务日志：journalctl -u xray -f"
-
     echo -e "${GREEN}================================================${NC}"
 
     send_telegram "$server_ip" "$link"
 }
 
-# ── 14. 主流程 ──────────────────────────────────────────────────
+# ── 15. 主流程 ──────────────────────────────────────────────────
 
 info "开始部署 VLESS + XTLS-RPRX-VISION + UDP..."
 
@@ -560,6 +471,7 @@ generate_keys
 backup_config
 write_config
 validate_config
+check_reality_target
 open_firewall
 start_xray
 print_and_notify
