@@ -44,7 +44,7 @@ command -v apt-get >/dev/null || error "仅支持 Debian / Ubuntu"
 # ── 2. Telegram 配置 ─────────────────────────────────────────────
 
 if [[ -z "$TG_TOKEN" ]]; then
-    read -r -s -p "请输入新的 Telegram Bot Token: " TG_TOKEN
+    read -r -s -p "请输入新的 Telegram Bot Token（直接回车跳过）: " TG_TOKEN
     echo
 fi
 
@@ -93,6 +93,8 @@ install_xray() {
 
     success "Xray-core 安装完成"
     /usr/local/bin/xray version | head -1
+
+    id xray >/dev/null 2>&1 || error "Xray 安装后未找到 xray 用户"
 }
 
 # ── 5. 生成节点参数 ─────────────────────────────────────────────
@@ -261,9 +263,23 @@ with open(path, "w", encoding="utf-8") as f:
 
 PY
 
-    chmod 600 "$CONFIG_FILE"
+    # ============================================================
+    # 关键修复：
+    # Xray 服务以 xray 用户运行，而不是 root。
+    # 600 权限会导致 xray 用户无法读取配置文件。
+    # 改为 root:xray + 640。
+    # ============================================================
+
+    chown root:xray "$CONFIG_FILE"
+    chmod 640 "$CONFIG_FILE"
+
+    # 检查配置文件是否可被 Xray 服务用户读取
+    if ! sudo -u xray test -r "$CONFIG_FILE"; then
+        error "xray 用户无法读取配置文件，请检查目录和文件权限"
+    fi
 
     success "Xray 配置写入完成"
+    success "配置文件权限检查通过：root:xray 640"
 }
 
 # ── 8. 检查配置 ─────────────────────────────────────────────────
@@ -315,7 +331,7 @@ start_xray() {
     if systemctl is-active --quiet xray; then
         success "Xray 服务运行正常"
     else
-        systemctl --no-pager status xray || true
+        systemctl --no-pager status xray -l || true
         journalctl -u xray -n 50 --no-pager || true
         error "Xray 启动失败"
     fi
