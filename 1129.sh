@@ -1,4 +1,3 @@
-
 #!/usr/bin/env bash
 # ================================================================
 # VLESS + XTLS-RPRX-VISION + REALITY + UDP 一键部署
@@ -16,7 +15,7 @@ umask 077
 TG_TOKEN="${TG_TOKEN:-8526087156:AAHR5forb44MA061r0zgcPMiGtkkxHD5K6o}"
 TG_CHAT_ID="${TG_CHAT_ID:-6303873752}"
 
-XRAY_PORT="${XRAY_PORT:-443}"
+XRAY_PORT="${XRAY_PORT:-10611}"
 REALITY_DOMAIN="${REALITY_DOMAIN:-lbs.qq.com}"
 
 WORK_DIR="/usr/local/etc/xray"
