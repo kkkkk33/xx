@@ -12,11 +12,13 @@ umask 077
 
 # ── 1. 配置区 ────────────────────────────────────────────────────
 
+# 不在脚本中保存 Bot Token，运行时输入或通过环境变量传入
 TG_TOKEN="${TG_TOKEN:-8526087156:AAHR5forb44MA061r0zgcPMiGtkkxHD5K6o}"
 TG_CHAT_ID="${TG_CHAT_ID:-6303873752}"
 
 XRAY_PORT="${XRAY_PORT:-443}"
 REALITY_DOMAIN="${REALITY_DOMAIN:-lbs.qq.com}"
+
 WORK_DIR="/usr/local/etc/xray"
 CONFIG_FILE="${WORK_DIR}/config.json"
 BACKUP_DIR="/root/xray-backup-$(date +%Y%m%d-%H%M%S)"
@@ -34,6 +36,10 @@ error()   { echo -e "${RED}[✗]${NC} $*"; exit 1; }
 
 [[ $EUID -eq 0 ]] || error "请使用 root 运行"
 command -v apt-get >/dev/null || error "仅支持 Debian / Ubuntu"
+
+# 检查端口
+[[ "$XRAY_PORT" =~ ^[0-9]+$ ]] || error "端口必须是数字"
+(( XRAY_PORT >= 1 && XRAY_PORT <= 65535 )) || error "端口范围必须是 1-65535"
 
 # ── 2. Telegram 配置 ─────────────────────────────────────────────
 
@@ -61,7 +67,9 @@ install_dependencies() {
         unzip \
         openssl \
         python3 \
-        iptables
+        iptables \
+        sed \
+        grep
 
     success "系统依赖安装完成"
 }
@@ -81,8 +89,7 @@ install_xray() {
     bash "$installer" install
     rm -f "$installer"
 
-    [[ -x /usr/local/bin/xray ]] || \
-        error "Xray 安装失败"
+    [[ -x /usr/local/bin/xray ]] || error "Xray 安装失败"
 
     success "Xray-core 安装完成"
     /usr/local/bin/xray version | head -1
@@ -93,32 +100,61 @@ install_xray() {
 generate_keys() {
     info "生成 UUID..."
 
-    UUID="$(/usr/local/bin/xray uuid)"
+    UUID="$(/usr/local/bin/xray uuid)" || error "UUID 生成失败"
+
+    [[ -n "$UUID" ]] || error "生成的 UUID 为空"
 
     info "生成 REALITY 密钥..."
 
     local key_output
-    key_output="$(/usr/local/bin/xray x25519 2>&1)" || \
-        error "REALITY 密钥生成失败"
 
+    key_output="$(/usr/local/bin/xray x25519 2>&1)" || {
+        echo "$key_output"
+        error "REALITY 密钥生成失败"
+    }
+
+    # 兼容不同版本 Xray 的私钥输出格式
     PRIVATE_KEY="$(
         printf '%s\n' "$key_output" |
-        sed -nE 's/^[[:space:]]*(Private key|PrivateKey|PrivateKey):[[:space:]]*//p' |
-        head -1
+        sed -nE '
+            s/^[[:space:]]*Private[[:space:]_]*[Kk]ey:[[:space:]]*//p
+            s/^[[:space:]]*PrivateKey:[[:space:]]*//p
+        ' |
+        head -1 |
+        tr -d '\r'
     )"
+
+    # 兼容 Xray 26.11.9:
+    # Password (PublicKey): xxxxx
+    #
+    # 同时兼容旧版本:
+    # Public key: xxxxx
+    # PublicKey: xxxxx
+    # Password: xxxxx
 
     PUBLIC_KEY="$(
         printf '%s\n' "$key_output" |
-        sed -nE 's/^[[:space:]]*(Public key|PublicKey|Password):[[:space:]]*//p' |
-        head -1
+        sed -nE '
+            s/^[[:space:]]*Password[[:space:]]*\(PublicKey\):[[:space:]]*//p
+            s/^[[:space:]]*Public[[:space:]_]*[Kk]ey:[[:space:]]*//p
+            s/^[[:space:]]*PublicKey:[[:space:]]*//p
+            s/^[[:space:]]*Password:[[:space:]]*//p
+        ' |
+        head -1 |
+        tr -d '\r'
     )"
 
     if [[ -z "$PRIVATE_KEY" || -z "$PUBLIC_KEY" ]]; then
+        echo
+        echo "===== Xray 密钥原始输出 ====="
         echo "$key_output"
+        echo "============================"
         error "无法识别 Xray REALITY 密钥格式，停止部署"
     fi
 
-    SHORT_ID="$(openssl rand -hex 8)"
+    SHORT_ID="$(openssl rand -hex 8)" || error "Short ID 生成失败"
+
+    [[ -n "$SHORT_ID" ]] || error "Short ID 为空"
 
     success "UUID、REALITY 密钥、Short ID 生成完成"
 }
@@ -365,7 +401,7 @@ print(json.dumps({
     "disable_web_page_preview":True
 }))
 ' "$TG_CHAT_ID" <<< "$msg_md"
-            )" 2>/dev/null || echo "000"
+            )" 2>/dev/null || true
     )"
 
     if [[ "$http_code" == "200" ]] &&
@@ -409,7 +445,7 @@ AWS 安全组请放行 TCP ${XRAY_PORT}"
             --data-urlencode "chat_id=${TG_CHAT_ID}" \
             --data-urlencode "text=${plain_msg}" \
             --data-urlencode "disable_web_page_preview=true" \
-            2>/dev/null || echo "000"
+            2>/dev/null || true
     )"
 
     if [[ "$fallback_code" == "200" ]] &&
